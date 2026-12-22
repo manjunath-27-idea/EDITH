@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import deque
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -48,6 +49,7 @@ MEMORY_FILE = APP_DIR / "memory.json"
 REMINDERS_FILE = APP_DIR / "reminders.json"
 CRASH_FILE = APP_DIR / "crash.log"
 SESSION_FILE = APP_DIR / "session.json"
+ACTIVITY_FILE = APP_DIR / "activity.log"
 VERSION = "2.0.0"
 WHATS_NEW = {
     "2.0.0": "smooth confident neural Edith voice (whole-word name, spell command), "
@@ -57,7 +59,8 @@ WHATS_NEW = {
              "Spotify/media keys, calendar/date/time, male/female voices, updates and crash reports.",
 }
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "voice_enabled": True,
+    # Replies stay silent by default so commands work quietly; say 'voice on' to speak.
+    "voice_enabled": False,
     "whisper_model": "base",
     "offline_stt": True,
     # Offline by default: the app itself never goes online. Set to true if you
@@ -78,14 +81,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Voice & wake word
     "wake_word_enabled": True,
     "wake_word": "hi edith",
+    "mic_device": "",             # optional microphone index or name; auto avoids virtual mics
     "long_speech_seconds": 120,
     "streaming_stt": True,
     "tts_engine": "auto",          # auto (smooth neural, falls back local), edge, sapi
     "voice_gender": "female",      # female or male
     "voice_name": "",              # optional explicit voice name e.g. en-US-AvaNeural
     "voice_speed": 0,              # SAPI rate -10..10 / edge speed steps (~5% each)
-    "voice_pitch": -2,             # edge neural pitch in Hz (slightly softer/calmer)
+    "voice_pitch": 0,              # edge neural pitch in Hz (-20..20, 0 = normal)
     "voice_volume": 1.0,
+    # UI: caption bubble can stay hidden behind a small draggable icon
+    "caption_visible": False,
+    "bubble_x": "",
+    "bubble_y": "",
+    "icon_x": "",
+    "icon_y": "",
     # Typing & dictation
     "typing_method": "auto",       # auto (paste, terminal-aware) or unicode
     "dictation_default": False,
@@ -325,7 +335,13 @@ def parse_hotkey(spec: str, default_vk: int = 0x45, default_mods: int = 0x0001) 
 
 
 def get_clipboard() -> Optional[str]:
-    if not user32.OpenClipboard(None):
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
         return None
     try:
         handle = user32.GetClipboardData(CF_UNICODETEXT)
@@ -352,7 +368,13 @@ def set_clipboard(text: str) -> None:
         raise OSError("GlobalLock failed")
     ctypes.memmove(ptr, data, len(data))
     kernel32.GlobalUnlock(handle)
-    if not user32.OpenClipboard(None):
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
         raise OSError("OpenClipboard failed")
     try:
         user32.EmptyClipboard()
@@ -596,9 +618,129 @@ def _pcm_rms(samples: "array.array") -> float:
     return math.sqrt(sum(x * x for x in samples) / n)
 
 
+_VIRTUAL_MIC_WORDS = (
+    "virtual", "audio relay", "audiorelay", "voicemeeter", "stereo mix",
+    "sound mapper", "primary sound capture", "vb-audio", "cable output",
+    "loopback", "wave link", "voicemod",
+)
+
+
+def _is_virtual_mic_name(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(w in low for w in _VIRTUAL_MIC_WORDS)
+
+
+def list_input_devices(pa: Any = None) -> List[Dict[str, Any]]:
+    """List usable microphone inputs (index, name, default, virtual)."""
+    import pyaudio
+
+    own = pa is None
+    if own:
+        pa = pyaudio.PyAudio()
+    try:
+        try:
+            default_idx = int(pa.get_default_input_device_info().get("index", -1))
+        except Exception:
+            default_idx = -1
+        devices: List[Dict[str, Any]] = []
+        for i in range(int(pa.get_device_count())):
+            try:
+                d = pa.get_device_info_by_index(i)
+                if int(d.get("maxInputChannels", 0) or 0) <= 0:
+                    continue
+                name = str(d.get("name", f"Device {i}")).strip()
+                devices.append({
+                    "index": i,
+                    "name": name,
+                    "rate": int(float(d.get("defaultSampleRate", 44100) or 44100)),
+                    "default": i == default_idx,
+                    "virtual": _is_virtual_mic_name(name),
+                })
+            except Exception:
+                continue
+        return devices
+    finally:
+        if own:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+
+
+def resolve_mic_index(pa: Any, preference: Any = "") -> Optional[int]:
+    """Pick the microphone EDITH should use.
+
+    An explicit index/name in config wins. Otherwise the Windows default is
+    used unless it is a silent virtual/loopback device (like AudioRelay or
+    Stereo Mix), in which case a real physical microphone is preferred.
+    """
+    devices = list_input_devices(pa)
+    if not devices:
+        return None
+    pref = str(preference or "").strip()
+    if pref:
+        if pref.isdigit():
+            idx = int(pref)
+            if any(d["index"] == idx for d in devices):
+                return idx
+        low = pref.lower()
+        matches = [d for d in devices if low in d["name"].lower()]
+        if matches:
+            matches.sort(key=lambda d: (d["virtual"], not d["default"], d["index"]))
+            return int(matches[0]["index"])
+    default_dev = next((d for d in devices if d["default"]), None)
+    if default_dev is not None and not default_dev["virtual"]:
+        return int(default_dev["index"])
+    physical = [
+        d for d in devices
+        if not d["virtual"] and any(
+            k in d["name"].lower() for k in ("microphone", "mic ", "headset", "realtek", "usb", "webcam")
+        )
+    ]
+    if physical:
+        physical.sort(key=lambda d: (not d["name"].lower().startswith("microphone"), d["index"]))
+        return int(physical[0]["index"])
+    if default_dev is not None:
+        return int(default_dev["index"])
+    return int(devices[0]["index"])
+
+
+def _open_input_stream(pa: Any, preference: Any = "", rate: int = 16000, chunk: int = 1024) -> Tuple[Any, int, str]:
+    """Open a 16 kHz mono PyAudio stream, falling back to safe devices."""
+    import pyaudio
+
+    candidates: List[int] = []
+    primary = resolve_mic_index(pa, preference)
+    if primary is not None:
+        candidates.append(primary)
+    try:
+        dflt = int(pa.get_default_input_device_info().get("index", -1))
+        if dflt >= 0 and dflt not in candidates:
+            candidates.append(dflt)
+    except Exception:
+        pass
+    devices = list_input_devices(pa)
+    for d in devices:
+        if not d["virtual"] and int(d["index"]) not in candidates:
+            candidates.append(int(d["index"]))
+    last_err: Optional[Exception] = None
+    for idx in candidates:
+        try:
+            stream = pa.open(format=pyaudio.paInt16, channels=1, rate=rate,
+                             input=True, frames_per_buffer=chunk,
+                             input_device_index=idx)
+            name = next((str(d["name"]) for d in devices if int(d["index"]) == idx), f"Device {idx}")
+            return stream, idx, name
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"no usable microphone ({last_err})")
+
+
 def record_wav(path: str, max_seconds: float = 120.0, initial_timeout: float = 6.0,
                silence_hold: float = 1.2, stop_event: Optional[threading.Event] = None,
-               on_progress: Optional[Callable[[List[bytes], float, float], None]] = None) -> bool:
+               on_progress: Optional[Callable[[List[bytes], float, float], None]] = None,
+               mic_device: Any = "") -> bool:
     """Record 16 kHz mono speech with simple energy VAD via PyAudio.
 
     Long speech is supported (default 120 s, configurable). While recording,
@@ -613,18 +755,18 @@ def record_wav(path: str, max_seconds: float = 120.0, initial_timeout: float = 6
     pa = pyaudio.PyAudio()
     stream = None
     try:
-        stream = pa.open(format=pyaudio.paInt16, channels=1, rate=rate,
-                         input=True, frames_per_buffer=chunk)
+        stream, _idx, _name = _open_input_stream(pa, mic_device, rate, chunk)
         ambient = []
-        for _ in range(8):  # ~0.5 s ambient calibration
+        for _ in range(4):  # ~0.25 s ambient calibration (median is outlier-safe)
             if stop_event is not None and stop_event.is_set():
                 return False
             data = stream.read(chunk, exception_on_overflow=False)
             samples = array.array("h")
             samples.frombytes(data)
             ambient.append(_pcm_rms(samples))
-        ambient_level = sum(ambient) / len(ambient) if ambient else 0.0
-        threshold = max(260.0, ambient_level * 2.5 + 60.0)
+        ambient.sort()
+        ambient_level = ambient[len(ambient) // 2] if ambient else 0.0
+        threshold = max(200.0, ambient_level * 2.8 + 60.0)
 
         frames: List[bytes] = []
         started = False
@@ -817,11 +959,16 @@ class Speaker:
             self._q.put(text.strip())
 
     def stop(self) -> None:
+        """Drop any queued speech without killing the speaker thread."""
         while not self._q.empty():
             try:
                 self._q.get_nowait()
             except queue.Empty:
                 break
+
+    def shutdown(self) -> None:
+        """Clear queued speech and stop the speaker worker (used on quit)."""
+        self.stop()
         self._q.put(None)
 
     def _emit(self, state: str) -> None:
@@ -850,7 +997,10 @@ class Speaker:
             try:
                 self._speak_blocking(text)
             finally:
-                self._emit("idle")
+                # Stay in "speaking" while more lines are queued so the wake
+                # listener never unpauses in a gap between two sentences.
+                if self._q.empty():
+                    self._emit("idle")
 
     def _gender(self) -> str:
         g = str(self.config.get("voice_gender") or "female").strip().lower()
@@ -879,14 +1029,14 @@ class Speaker:
                 steps = int(self.config.get("voice_speed") or 0)
             except Exception:
                 steps = 0
-            # Slightly slower (-2%) keeps the delivery calm, smooth and assured.
-            speed = max(-50, min(50, steps * 5 - 2))
+            # Normal natural pace (0% = voice default; voice_speed adjusts by 5% steps).
+            speed = max(-50, min(50, steps * 5))
             rate = f"{speed:+d}%"
             try:
-                pv = self.config.get("voice_pitch", -2)
-                pitch_hz = -2 if pv is None else max(-20, min(20, int(float(pv))))
+                pv = self.config.get("voice_pitch", 0)
+                pitch_hz = 0 if pv is None else max(-20, min(20, int(float(pv))))
             except Exception:
-                pitch_hz = -2
+                pitch_hz = 0
             pitch = f"{pitch_hz:+d}Hz"
             fd, tmp = tempfile.mkstemp(suffix=".mp3", prefix="edith_tts_")
             os.close(fd)
@@ -1059,41 +1209,119 @@ class Speaker:
 # ---------------------------------------------------------------------------
 
 _STT_WORKER_SRC = r"""
-import sys, json, os, wave
+import sys, json, os, re, wave
 model_name = sys.argv[1]
 cache = os.path.join(os.path.expanduser("~"), ".cache", "whisper")
-model_path = os.path.join(cache, model_name + ".pt")
-if not os.path.exists(model_path):
-    print(json.dumps({"error": "model file missing: " + model_path}), flush=True)
-    sys.exit(0)
-import numpy as np
-import whisper
-model = whisper.load_model(model_name, device="cpu", download_root=cache)
-print(json.dumps({"ready": True}), flush=True)
-HALLUC = {"", "you", "thank you", "thank you.", "thanks for watching",
+os.makedirs(cache, exist_ok=True)
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+HALLUC = {"", "you", "thank you", "thanks for watching",
           "thanks for watching!", "thank you for watching", "thank you for watching.",
-          "bye", "bye.", "okay", "okay.", "please subscribe", "[music]",
+          "bye", "okay", "please subscribe", "[music]",
           "(silence)", "[silence]", "[blank_audio]", ".", "..."}
+
+backend = None
+model = None
+fw_name = model_name if model_name.endswith(".en") else model_name + ".en"
+pt_path = os.path.join(cache, model_name + ".pt")
+fw_dir = os.path.join(cache, "models--Systran--faster-whisper-" + fw_name)
+
+# Fast CPU engine first (no PyTorch import: ~1-4 s per clip instead of ~20 s).
+# Only used when its model is already cached, or when the old .pt file is absent.
+try:
+    if os.path.isdir(fw_dir) or not os.path.exists(pt_path):
+        from faster_whisper import WhisperModel
+        try:
+            import psutil
+            threads = max(2, int(psutil.cpu_count(logical=True) or 4))
+        except Exception:
+            threads = 4
+        model = WhisperModel(fw_name, device="cpu", compute_type="int8",
+                             download_root=cache, cpu_threads=threads)
+        backend = "faster-whisper"
+except Exception:
+    model = None
+    backend = None
+
+import numpy as np
+if model is None:
+    try:
+        import whisper
+        model = whisper.load_model(model_name, device="cpu", download_root=cache)
+        backend = "whisper"
+    except Exception as exc:
+        emit({"error": "speech model failed to load: " + str(exc)})
+        sys.exit(0)
+
+emit({"ready": True, "backend": backend})
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
     try:
         with wave.open(line, "rb") as w:
+            sr = w.getframerate()
+            nch = w.getnchannels()
             raw = w.readframes(w.getnframes())
         samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if nch > 1:
+            samples = samples.reshape(-1, nch).mean(axis=1)
+        if sr != 16000 and samples.size:
+            # simple linear resample (our recorder always writes 16 kHz)
+            n_out = max(1, int(round(samples.size * 16000.0 / sr)))
+            x_old = np.linspace(0.0, 1.0, samples.size, endpoint=False)
+            x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+            samples = np.interp(x_new, x_old, samples).astype(np.float32)
         if samples.size < 1600 or float(np.sqrt(np.mean(samples ** 2))) < 0.004:
             text = ""
+        elif backend == "faster-whisper":
+            segments, _info = model.transcribe(
+                samples, language="en", beam_size=1, best_of=1,
+                vad_filter=False, condition_on_previous_text=False,
+                without_timestamps=True)
+            text = "".join(s.text for s in segments).strip()
         else:
             res = model.transcribe(samples, language="en", fp16=False, temperature=0.0,
                                    condition_on_previous_text=False, verbose=None)
             text = (res.get("text") or "").strip()
-        if text.lower() in HALLUC:
+        # "OpenNotePad" -> "Open Note Pad" so concatenated words still route.
+        text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text.lower().strip(" .!,") in HALLUC:
             text = ""
-        print(json.dumps({"text": text}), flush=True)
+        emit({"text": text})
     except Exception as e:
-        print(json.dumps({"error": str(e)}), flush=True)
+        emit({"error": str(e)})
 """
+
+
+def _stt_cache_dir() -> Path:
+    return Path.home() / ".cache" / "whisper"
+
+
+def _fw_model_name(model_name: str) -> str:
+    m = str(model_name or "base").strip() or "base"
+    return m if m.endswith(".en") else m + ".en"
+
+
+def _faster_whisper_cached(model_name: str) -> bool:
+    """True when the fast CTranslate2 Whisper model is already on disk."""
+    d = _stt_cache_dir() / f"models--Systran--faster-whisper-{_fw_model_name(model_name)}"
+    try:
+        return d.is_dir() and any(d.rglob("model.bin"))
+    except Exception:
+        return False
+
+
+def _faster_whisper_installed() -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec("faster_whisper") is not None
+    except Exception:
+        return False
 
 
 class LocalSTT:
@@ -1103,9 +1331,11 @@ class LocalSTT:
         self.model = model
         self.proc: Optional[subprocess.Popen] = None
         self.lock = threading.Lock()
+        self.ready = False
+        self.backend = ""
 
     def model_path(self) -> Path:
-        return Path.home() / ".cache" / "whisper" / f"{self.model}.pt"
+        return _stt_cache_dir() / f"{self.model}.pt"
 
     def _python(self) -> Optional[str]:
         if not getattr(sys, "frozen", False):
@@ -1119,7 +1349,20 @@ class LocalSTT:
         return shutil.which("python") or shutil.which("py")
 
     def available(self) -> bool:
-        return self.model_path().exists() and bool(self._python())
+        if not self._python():
+            return False
+        if _faster_whisper_cached(self.model) or _faster_whisper_installed():
+            return True
+        return self.model_path().exists()
+
+    def preload(self) -> bool:
+        """Start the worker and load the model now (background) so the first
+        'hi edith' answers immediately instead of waiting for model startup."""
+        with self.lock:
+            try:
+                return self._ensure()
+            except Exception:
+                return False
 
     def _ensure(self) -> bool:
         if self.proc is not None and self.proc.poll() is None:
@@ -1143,6 +1386,8 @@ class LocalSTT:
             if not data.get("ready"):
                 self.close()
                 return False
+            self.ready = True
+            self.backend = str(data.get("backend") or "")
             return True
         except Exception:
             self.close()
@@ -1169,6 +1414,7 @@ class LocalSTT:
                 return None
 
     def close(self) -> None:
+        self.ready = False
         if self.proc is not None:
             try:
                 if self.proc.stdin:
@@ -1180,27 +1426,94 @@ class LocalSTT:
 
 
 class WakeWordListener(threading.Thread):
-    """Always-listening wake word ("hi edith") using short local Whisper clips.
+    """Always-listening wake word ("hi edith") using local Whisper clips.
 
     Pauses while EDITH is recording, thinking, typing or speaking so it never
     reacts to EDITH's own voice. Emits the text spoken after the wake phrase.
+    Uses one persistent microphone stream with adaptive noise floor and a
+    pre-roll buffer, and tolerates common Whisper mis-hearings ("hi edit",
+    "hi eddie", "hi ed", etc.). No voice training is required.
     """
 
-    WAKE_WORDS = r"(?:edith|e d i t h|ed it h|edit h)"
+    GREETINGS = {"hi", "hii", "hey", "hello", "ok", "okay", "yo", "high", "hai"}
+    FILLERS = {"um", "uh", "well", "now", "and", "so", "please"}
+    LOOSE_WAKE = {"edit", "edi", "edie", "eddie", "eddy", "ed", "edis", "edid",
+                  "edith", "edyth", "edwards", "edward", "eadith", "ediths"}
+    # Words that make a mis-heard wake phrase plausible ("I edit close notepad").
+    COMMAND_STARTS = {
+        "open", "launch", "start", "run", "close", "kill", "exit", "terminate",
+        "type", "write", "dictate", "go", "navigate", "show", "find", "search",
+        "create", "make", "list", "set", "turn", "play", "pause", "next",
+        "previous", "volume", "mute", "minimize", "maximize", "switch", "snap",
+        "take", "click", "press", "tell", "remind", "what", "who", "when",
+        "where", "why", "how", "time", "date", "battery", "system", "status",
+        "help", "mic", "voice", "wake", "speak", "use", "read", "repeat",
+        "screenshot", "lock", "shutdown", "restart", "sleep", "refresh", "add",
+        "do", "stop",
+    }
+    LOOSE_WAKE_FOLLOW = {"edit", "edith", "edyth", "edie", "eddie", "eddy", "ed",
+                         "edis", "edid", "edited", "edits", "eat", "ate", "it",
+                         "et", "its"}
 
     def __init__(self, stt: LocalSTT, wake_phrase: str,
-                 emit: Callable[[str], None], pause_event: threading.Event) -> None:
+                 emit: Callable[[str], None], pause_event: threading.Event,
+                 mic_device: Any = "") -> None:
         super().__init__(daemon=True, name="edith-wake")
         self.stt = stt
         self.wake_phrase = wake_phrase or "hi edith"
         self.emit = emit
         self.pause_event = pause_event
+        self.mic_device = mic_device
         self._stop = threading.Event()
+        self._clips: "queue.Queue[Optional[List[bytes]]]" = queue.Queue(maxsize=2)
+        self._stt_thread: Optional[threading.Thread] = None
+        self.last_heard = ""
+        self.last_error = ""
+        self.device_name = ""
+        self.started_at = 0.0
 
     @staticmethod
     def normalize(text: str) -> str:
-        s = re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower())
+        s = str(text or "").lower()
+        s = re.sub(r"[^a-z0-9 ]+", " ", s)
+        # Join letter-by-letter styles: "e d i t h", "ed it h", "edit h".
+        s = re.sub(r"\bedit\s+h\b", "edith", s)
+        s = re.sub(r"\bedi\s+th\b", "edith", s)
+        s = re.sub(r"\be\s*d\s*i\s*t\s*h\b", "edith", s)
         return re.sub(r"\s+", " ", s).strip()
+
+    @staticmethod
+    def _token_ok(token: str, loose: bool = False) -> bool:
+        t = token.strip().lower()
+        if not t:
+            return False
+        if t in ("edith", "edyth", "eddis", "ediths"):
+            return True
+        if t in ("edit", "edi", "edie", "eddie", "eddy", "ed"):
+            return bool(loose and t in WakeWordListener.LOOSE_WAKE)
+        ratio = difflib.SequenceMatcher(None, t, "edith").ratio()
+        if ratio >= 0.85 and t.startswith("e"):
+            return True
+        if loose and (t in WakeWordListener.LOOSE_WAKE or
+                      (len(t) >= 2 and t.startswith("e") and ratio >= 0.6)):
+            return True
+        return False
+
+    @classmethod
+    def _loose_wake(cls, words: List[str]) -> Optional[int]:
+        """Whisper often hears 'hi edith' as 'I edit' / 'I eat its' / 'height eat'.
+        Return the index of the first word after that mis-heard wake phrase."""
+        if len(words) < 2:
+            return None
+        w0, w1 = words[0], words[1]
+        if w0 not in ("i", "a", "eye", "high", "height"):
+            return None
+        if w1 not in cls.LOOSE_WAKE_FOLLOW:
+            return None
+        j = 2
+        if j < len(words) and words[j] in ("it", "its", "it's", "a", "the"):
+            j += 1
+        return j
 
     @classmethod
     def parse(cls, text: str) -> Optional[str]:
@@ -1208,50 +1521,194 @@ class WakeWordListener(threading.Thread):
         norm = cls.normalize(text)
         if not norm:
             return None
-        m = re.match(
-            r"^(?:(?:hi|hey|hello|ok|okay|yo)\s+)*" + cls.WAKE_WORDS + r"\b[,\s]*(.*)$",
-            norm,
-        )
-        if not m:
-            return None
-        return m.group(1).strip()
+        words = norm.split()
+        # Whisper mis-hearings at the start ("I edit close notepad", "I eat its open notepad").
+        # Only accept them when a command-like verb follows, so ordinary sentences
+        # such as "I edit files in VS Code" and bare "I edit" are not treated as wake.
+        loose_j = cls._loose_wake(words)
+        if loose_j is not None:
+            rest_words = words[loose_j:]
+            if rest_words and rest_words[0] in cls.COMMAND_STARTS:
+                return " ".join(rest_words).strip()
+        only_fillers = True
+        for i, w in enumerate(words[:4]):
+            if w in cls.GREETINGS:
+                j = i + 1
+                if j < len(words) and words[j] == "there":
+                    j += 1
+                if j < len(words) and cls._token_ok(words[j], loose=True):
+                    return " ".join(words[j + 1:]).strip()
+                only_fillers = False
+                continue
+            if only_fillers and cls._token_ok(w, loose=False):
+                return " ".join(words[i + 1:]).strip()
+            if w not in cls.FILLERS:
+                only_fillers = False
+        return None
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "alive": self.is_alive(),
+            "device": self.device_name,
+            "last_heard": self.last_heard,
+            "last_error": self.last_error,
+            "model_ready": bool(self.stt.ready),
+            "backend": getattr(self.stt, "backend", ""),
+        }
 
     def stop(self) -> None:
         self._stop.set()
+        try:
+            self._clips.put_nowait(None)
+        except Exception:
+            pass
+
+    def _enqueue_clip(self, frames: List[bytes]) -> None:
+        if self.pause_event.is_set() or self._stop.is_set():
+            return
+        try:
+            self._clips.put_nowait(list(frames))
+        except queue.Full:
+            try:
+                self._clips.get_nowait()  # drop the older clip; keep the newest
+            except Exception:
+                pass
+            try:
+                self._clips.put_nowait(list(frames))
+            except Exception:
+                pass
+
+    def _stt_loop(self) -> None:
+        """Transcribe wake clips off the microphone thread so listening never blocks."""
+        while not self._stop.is_set():
+            try:
+                frames = self._clips.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if frames is None:
+                break
+            if self.pause_event.is_set() or self._stop.is_set():
+                continue
+            self._transcribe_clip(frames)
+
+    def _transcribe_clip(self, frames: List[bytes]) -> None:
+        import wave
+
+        tmp = ""
+        try:
+            fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="edith_wake_")
+            os.close(fd)
+            with wave.open(tmp, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"".join(frames))
+            text = self.stt.transcribe(tmp)
+            if not text or self.pause_event.is_set() or self._stop.is_set():
+                return
+            text = text.strip()
+            if text:
+                self.last_heard = text
+            rest = self.parse(text)
+            try:
+                record_activity("heard", source="wake", text=text[:300],
+                                wake=rest is not None,
+                                rest=(rest or "")[:300])
+            except Exception:
+                pass
+            if rest is not None:
+                try:
+                    self.emit(rest)
+                except Exception:
+                    pass
+                time.sleep(0.35)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
 
     def run(self) -> None:
+        self.started_at = time.time()
         if not self.stt.available():
+            self.last_error = "local Whisper model or Python not found"
             return
+        import pyaudio
+
+        self._stt_thread = threading.Thread(target=self._stt_loop, daemon=True,
+                                            name="edith-wake-stt")
+        self._stt_thread.start()
+        rate, chunk = 16000, 1024
         while not self._stop.is_set():
-            if self.pause_event.is_set():
-                self.pause_event.wait(0.15)
-                continue
-            tmp = ""
+            pa = None
+            stream = None
             try:
-                fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="edith_wake_")
-                os.close(fd)
-                ok = record_wav(tmp, max_seconds=5.0, initial_timeout=1.8,
-                                silence_hold=0.65, stop_event=self._stop)
-                if not ok or self.pause_event.is_set():
-                    continue
-                text = self.stt.transcribe(tmp)
-                if not text or self.pause_event.is_set() or self._stop.is_set():
-                    continue
-                rest = self.parse(text)
-                if rest is not None:
-                    try:
-                        self.emit(rest)
-                    except Exception:
-                        pass
-                    time.sleep(0.4)
-            except Exception:
-                time.sleep(2.0)
+                pa = pyaudio.PyAudio()
+                stream, _idx, self.device_name = _open_input_stream(
+                    pa, self.mic_device, rate, chunk)
+                self.last_error = ""
+                ambient: Optional[float] = None
+                preroll: "deque[bytes]" = deque(maxlen=8)
+                capturing: List[bytes] = []
+                capture_started = 0.0
+                last_voice = 0.0
+                voiced = 0
+                while not self._stop.is_set():
+                    if self.pause_event.is_set():
+                        try:
+                            stream.read(chunk, exception_on_overflow=False)
+                        except Exception:
+                            break
+                        capturing = []
+                        preroll.clear()
+                        ambient = None
+                        continue
+                    data = stream.read(chunk, exception_on_overflow=False)
+                    samples = array.array("h")
+                    samples.frombytes(data)
+                    rms = _pcm_rms(samples)
+                    now = time.time()
+                    if ambient is None:
+                        ambient = min(rms, 400.0)
+                        continue
+                    threshold = max(160.0, ambient * 3.0 + 50.0)
+                    if not capturing:
+                        preroll.append(data)
+                        if rms >= threshold:
+                            capturing = list(preroll)
+                            capture_started = now
+                            last_voice = now
+                            voiced = 1
+                        else:
+                            ambient = ambient * 0.97 + rms * 0.03
+                    else:
+                        capturing.append(data)
+                        if rms >= threshold:
+                            last_voice = now
+                            voiced += 1
+                        dur = now - capture_started
+                        if dur >= 6.0 or (now - last_voice >= 0.65 and dur >= 0.25):
+                            if voiced >= 2 and len(capturing) >= 8:
+                                self._enqueue_clip(capturing)
+                            capturing = []
+                            preroll.clear()
+                            ambient = None
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                time.sleep(1.5)
             finally:
-                if tmp:
-                    try:
-                        os.unlink(tmp)
-                    except Exception:
-                        pass
+                try:
+                    if stream is not None:
+                        stream.stop_stream()
+                        stream.close()
+                except Exception:
+                    pass
+                try:
+                    if pa is not None:
+                        pa.terminate()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -2436,6 +2893,45 @@ def record_crash_event(event: str, detail: str = "") -> None:
         pass
 
 
+def record_activity(kind: str, **data: Any) -> None:
+    """Append one JSON line to activity.log: every command (ok or failed), every
+    heard voice clip and every spoken acknowledgement, so behaviour can be audited."""
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        entry: Dict[str, Any] = {"at": datetime.now().isoformat(timespec="seconds"), "kind": kind}
+        entry.update(data)
+        with open(ACTIVITY_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+        try:
+            if ACTIVITY_FILE.stat().st_size > 512_000:
+                lines = ACTIVITY_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-1500:]
+                ACTIVITY_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def read_activity(limit: int = 20) -> List[Dict[str, Any]]:
+    events: List[Dict[str, Any]] = []
+    try:
+        if not ACTIVITY_FILE.exists():
+            return events
+        for line in ACTIVITY_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    events.append(obj)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return events[-limit:]
+
+
 def read_crash_events(limit: int = 20) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     try:
@@ -2779,8 +3275,8 @@ class AIProvider:
         if not self.enabled:
             return "AI is off (offline mode). All local commands work; free-form requests stay local."
         if not self.model:
-            return (f"AI is enabled but ai_model is empty. Set ai_model and ai_base_url "
-                    f"(currently {self.base_url or 'unset'}) in {CONFIG_FILE}, then restart EDITH.")
+            return ("AI is enabled but its model name is empty. "
+                    "Set ai_model and ai_base_url in EDITH's settings, then restart EDITH.")
         return (f"AI is connected: model '{self.model}' at {self.base_url}. "
                 f"It only handles free-form requests and 'ask ai ...'; every action still runs locally.")
 
@@ -2971,6 +3467,10 @@ class Engine:
         self.before_typing: Optional[Callable[[], None]] = None
         # Set by the UI so voice setting changes take effect immediately.
         self.on_voice_change: Optional[Callable[[], None]] = None
+        # Set by the UI to restart wake-word listening on the new microphone.
+        self.on_mic_change: Optional[Callable[[], None]] = None
+        # Set by the UI so 'mic status' can report the live wake listener.
+        self.wake_info: Optional[Callable[[], Dict[str, Any]]] = None
         # Last non-EDITH window seen in front, used by "where am i".
         self._last_external: Optional[Dict[str, Any]] = None
         # Dictation mode: MIC transcripts are typed into the active window.
@@ -3040,12 +3540,18 @@ class Engine:
         if not self.dry_run:
             save_config(self.config)
         if any(k in changes for k in ("tts_engine", "voice_gender", "voice_name",
-                                      "voice_speed", "voice_volume")):
+                                      "voice_speed", "voice_pitch", "voice_volume")):
             if self.on_voice_change is not None:
                 try:
                     self.on_voice_change()
                 except Exception:
                     pass
+        if any(k in changes for k in ("mic_device", "wake_word_enabled", "wake_word")) and \
+                self.on_mic_change is not None:
+            try:
+                self.on_mic_change()
+            except Exception:
+                pass
 
     def begin_session(self) -> str:
         """Detect unclean shutdown, missed reminders and version changes."""
@@ -3258,6 +3764,78 @@ class Engine:
         return (f"Voice: {gender}{spec}, engine '{engine}', speed {self.config.get('voice_speed', 0)}, "
                 f"volume {self.config.get('voice_volume', 1.0)}. Say 'use male voice' or "
                 "'use female voice' to switch.")
+
+    def mic_devices(self) -> List[Dict[str, Any]]:
+        try:
+            return list_input_devices()
+        except Exception:
+            return []
+
+    def mic_status_text(self) -> str:
+        devices = self.mic_devices()
+        chosen: Optional[Dict[str, Any]] = None
+        try:
+            import pyaudio
+            pa = pyaudio.PyAudio()
+            try:
+                idx = resolve_mic_index(pa, self.config.get("mic_device", ""))
+            finally:
+                pa.terminate()
+            chosen = next((d for d in devices if int(d["index"]) == idx), None)
+        except Exception:
+            chosen = None
+        lines: List[str] = []
+        if chosen:
+            lines.append(f"Microphone: {chosen['name']} (#{chosen['index']}"
+                         f"{', virtual' if chosen.get('virtual') else ''}).")
+        else:
+            lines.append("Microphone: no input device found.")
+        lines.append(f"Wake word: {'on' if self.config.get('wake_word_enabled', True) else 'off'} "
+                     f"('{self.config.get('wake_word', 'hi edith')}'). No voice training needed.")
+        model = str(self.config.get("whisper_model", "base") or "base")
+        if _faster_whisper_cached(model):
+            lines.append(f"Speech model: fast engine ready ({_fw_model_name(model)}).")
+        elif (Path.home() / ".cache" / "whisper" / f"{model}.pt").exists():
+            lines.append(f"Speech model: found ({Path.home() / '.cache' / 'whisper' / (model + '.pt')}).")
+        else:
+            lines.append(f"Speech model: missing ({model}).")
+        if self.wake_info is not None:
+            try:
+                info = self.wake_info() or {}
+                if info:
+                    alive = "running" if info.get("alive") else "not running"
+                    ready = "ready" if info.get("model_ready") else "loading"
+                    backend = f", {info.get('backend')}" if info.get("backend") else ""
+                    lines.append(f"Wake listener: {alive} ({ready}{backend})"
+                                 + (f" on {info.get('device')}" if info.get("device") else "") + ".")
+                    if info.get("last_heard"):
+                        lines.append(f"Last heard: \"{info.get('last_heard')}\".")
+                    if info.get("last_error"):
+                        lines.append(f"Listener error: {info.get('last_error')}.")
+            except Exception:
+                pass
+        return " ".join(lines)
+
+    def mic_devices_text(self) -> str:
+        devices = self.mic_devices()
+        if not devices:
+            return "No microphone input devices found."
+        selected_idx: Optional[int] = None
+        try:
+            import pyaudio
+            pa = pyaudio.PyAudio()
+            try:
+                selected_idx = resolve_mic_index(pa, self.config.get("mic_device", ""))
+            finally:
+                pa.terminate()
+        except Exception:
+            pass
+        parts: List[str] = []
+        for d in devices[:12]:
+            mark = " -> selected" if d["index"] == selected_idx else ""
+            virt = " [virtual]" if d.get("virtual") else ""
+            parts.append(f"#{d['index']} {d['name']}{virt}{mark}")
+        return "Microphones: " + "; ".join(parts) + ". Say 'use microphone <number or name>' to choose one."
 
     # -- helpers ---------------------------------------------------------
     def _step(self, text: str) -> None:
@@ -3575,8 +4153,8 @@ class Engine:
             pass
 
         return False, (
-            f"I don't know '{target_text}' as an app or a place yet. Try 'show places' to see "
-            f"what I know, 'go to C:\\full\\path', or 'refresh map' after installing something."
+            f"I don't know '{target_text}' as an app or a place yet. "
+            "Say 'show places' to see what I know, or 'refresh map' after installing something."
         ), None
 
     # -- closing ---------------------------------------------------------
@@ -3772,7 +4350,7 @@ class Engine:
         time.sleep(0.1)
         return user32.GetForegroundWindow() == hwnd
 
-    def focus_app_window(self, app: App, timeout: float = 5.0,
+    def focus_app_window(self, app: App, timeout: float = 8.0,
                          exclude_pids: Optional[set] = None) -> bool:
         names = self._app_process_names(app)
         hints = [h.lower() for h in app.titles]
@@ -3800,10 +4378,12 @@ class Engine:
             time.sleep(0.15)
         # If EDITH is somehow still in front, wait briefly for the previous
         # window (browser, editor, web form) to get focus back.
-        for _ in range(12):
+        for _ in range(15):
             if not is_own_foreground():
                 break
             time.sleep(0.08)
+        if is_own_foreground():
+            return False, "I couldn't bring another window to the front, so I didn't type anything."
         self._step("Typing...")
         method = str(self.config.get("typing_method") or "auto").strip().lower()
         proc = foreground_process_name()
@@ -3813,17 +4393,21 @@ class Engine:
             old_clip = get_clipboard()
             try:
                 set_clipboard(text)
-                time.sleep(0.05)
+                time.sleep(0.08)
                 # Terminals paste with Ctrl+Shift+V; every other app uses Ctrl+V.
                 if is_terminal:
                     hotkey("ctrl", "shift", "v")
                 else:
                     hotkey("ctrl", "v")
-                time.sleep(0.12)
+                # Keep our text on the clipboard until the target app has
+                # actually consumed it. Electron/VS Code reads the clipboard
+                # asynchronously; restoring the old clipboard after only
+                # ~0.1 s made it paste the PREVIOUS clipboard contents instead.
+                time.sleep(0.65)
                 if press_enter:
                     hotkey("enter")
                     entered = True
-                    time.sleep(0.08)
+                    time.sleep(0.12)
             except Exception:
                 # Clipboard blocked (some terminals/elevated fields): type directly.
                 type_unicode(text)
@@ -3831,7 +4415,7 @@ class Engine:
                     tap_key(0x0D)
                     entered = True
             finally:
-                if old_clip is not None:
+                if old_clip is not None and old_clip != text:
                     try:
                         set_clipboard(old_clip)
                     except Exception:
@@ -4415,8 +4999,7 @@ class Engine:
         if not question:
             return False, "Ask me something after 'ask ai'."
         if not self.ai.available():
-            return False, ("AI is not connected. " + self.ai.status() +
-                           f" To connect, add ai_enabled / ai_model / ai_base_url to {CONFIG_FILE} and restart EDITH.")
+            return False, ("AI is not connected. " + self.ai.status())
         self._step("Asking AI...")
         context_parts = []
         if self.config.get("memory_enabled", True):
@@ -4446,10 +5029,8 @@ class Engine:
 
         if not self.ai.available():
             return done(False, (
-                "I don't have a local command for that. Everything local still works: "
-                "open/close apps, go to places, find files, type, windows, files, system status. "
-                f"If you connect an AI ({CONFIG_FILE}: ai_enabled, ai_model, ai_base_url), "
-                "I'll use it only for free-form requests like this and still run any action locally."
+                "I didn't understand that command. Try 'help' to see what I can do, "
+                "or say it another way."
             ), "conversation")
         self._step("Asking the connected AI for a local action...")
         context_parts = []
@@ -4983,7 +5564,37 @@ class Engine:
         s = re.sub(r"\s+(?:please|now|for\s+me)$", "", s, flags=re.I).strip()
         return s
 
-    def process(self, user_text: str, progress_cb: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    @staticmethod
+    def _split_targets(text: str) -> List[str]:
+        """Split 'notepad and browser, calculator' into individual app targets."""
+        parts = re.split(r"\s*(?:,\s*and\s+|,\s*|\s+and\s+|\s+&\s+|\s+plus\s+|\s+then\s+)\s*",
+                         (text or "").strip(), flags=re.I)
+        return [p.strip(" .") for p in parts if p and p.strip(" .")]
+
+    def activity_log_text(self) -> str:
+        """Short human-readable summary of the most recent activity log entries."""
+        events = read_activity(12)
+        if not events:
+            return "No activity logged yet."
+        rows: List[str] = []
+        for ev in events[-8:]:
+            at = str(ev.get("at") or "")
+            clock = at[11:19] if len(at) >= 19 else at
+            kind = str(ev.get("kind") or "")
+            if kind == "command":
+                src = str(ev.get("source") or "text")
+                verdict = "OK" if ev.get("ok") else "FAILED"
+                said = str(ev.get("input") or "")[:48]
+                act = str(ev.get("action") or "")
+                rows.append(f"{clock} [{src}] '{said}' -> {verdict} ({act})")
+            elif kind == "heard":
+                rows.append(f"{clock} [mic heard] '{str(ev.get('text') or '')[:60]}'")
+            elif kind == "error":
+                rows.append(f"{clock} [error] {str(ev.get('detail') or '')[:60]}")
+        return "Recent activity: " + "; ".join(rows) + f". Full log: {ACTIVITY_FILE.name} in EDITH's data folder."
+
+    def process(self, user_text: str, progress_cb: Optional[Callable[[str], None]] = None,
+                source: str = "text") -> Dict[str, Any]:
         self._progress = progress_cb
         raw = (user_text or "").strip()
         q = self._normalize_command(raw)
@@ -5005,6 +5616,9 @@ class Engine:
                 self.context["last_action"] = action
             if raw or styled:
                 self._log_turn(raw, styled)
+                if not self.dry_run:
+                    record_activity("command", source=source, input=raw, action=action,
+                                    ok=bool(ok), response=styled[:600])
             return {"ok": ok, "response": styled, "action": action,
                     "options": options, "option_commands": commands}
 
@@ -5040,7 +5654,7 @@ class Engine:
         if re.fullmatch(r"(?:do\s+(?:that|it)\s+again|repeat(?:\s+that)?|again|same(?:\s+again)?)", low):
             last_cmd = str(self.context.get("last_command") or "").strip()
             if last_cmd and last_cmd.lower() != low:
-                return self.process(last_cmd, progress_cb=progress_cb)
+                return self.process(last_cmd, progress_cb=progress_cb, source=source)
             return done(False, "There's nothing to repeat yet. Try a command first.", "conversation")
         if re.fullmatch(r"(?:open|launch|show)\s+(?:it|that)(?:\s+again)?|open\s+the\s+same(?:\s+one)?", low):
             last_app = self.context.get("last_app")
@@ -5090,7 +5704,48 @@ class Engine:
                         idx = i
                         break
             if idx is not None and idx < len(commands):
-                return self.process(commands[idx], progress_cb=progress_cb)
+                return self.process(commands[idx], progress_cb=progress_cb, source=source)
+
+        # 0.65 Microphone / wake-word diagnostics and device selection
+        if re.fullmatch(
+            r"(?:mic(?:rophone)?|wake(?:\s*word)?)\s+(?:status|info|check)|"
+            r"(?:why\s+is|is)\s+(?:my\s+)?(?:wake\s*word|mic(?:rophone)?)\s+(?:not\s+)?working|"
+            r"wake\s+word\s+help", low):
+            return done(True, self.mic_status_text(), "mic")
+        if re.fullmatch(
+            r"(?:list|show)\s+(?:my\s+)?(?:microphones?|mics?|input\s+devices?)|"
+            r"(?:mic(?:rophone)?|input)\s+devices?", low):
+            return done(True, self.mic_devices_text(), "mic")
+        m = re.match(r"^(?:use|set|select|switch(?:\s+to)?|change(?:\s+to)?)\s+(?:the\s+)?"
+                     r"(?:microphone|mic)(?:\s+(?:to|as))?\s+(.+)$", q, re.I)
+        if m:
+            target = m.group(1).strip().strip(" .")
+            if not self.mic_devices():
+                return done(False, "No microphone input devices found.", "mic")
+            match = None
+            if target.isdigit():
+                match = next((d for d in self.mic_devices() if int(d["index"]) == int(target)), None)
+            else:
+                hits = [d for d in self.mic_devices() if target.lower() in d["name"].lower()]
+                hits.sort(key=lambda d: (d.get("virtual", False), not d.get("default", False), d["index"]))
+                match = hits[0] if hits else None
+            if match is None:
+                return done(False, f"No microphone matches '{target}'. Say 'list microphones' to see available devices.", "mic")
+            self._update_config(mic_device=match["name"])
+            return done(True, f"Microphone set to {match['name']} (#{match['index']}). "
+                              "Wake word listener restarted on that mic.", "mic")
+        if re.fullmatch(
+            r"wake\s*word\s+(?:off|disable)|"
+            r"(?:disable|turn\s+off|stop)\s+(?:the\s+)?wake\s*word|"
+            r"stop\s+listening\s+for\s+(?:the\s+)?wake\s*word", low):
+            self._update_config(wake_word_enabled=False)
+            return done(True, "Wake word listening is off. The microphone is only used when you press MIC.", "mic")
+        if re.fullmatch(
+            r"wake\s*word\s+(?:on|enable)|"
+            r"(?:enable|turn\s+on|start)\s+(?:the\s+)?wake\s*word|"
+            r"start\s+listening\s+for\s+(?:the\s+)?wake\s*word", low):
+            self._update_config(wake_word_enabled=True)
+            return done(True, "Wake word listening is on. Say 'hi Edith'.", "mic")
 
         # 0.7 Voice settings (male/female neural-style voices, speed, on/off)
         if re.fullmatch(
@@ -5524,15 +6179,33 @@ class Engine:
             ok, msg, _ = self.type_text(text, press_enter=press_enter)
             return done(ok, msg, "typing")
 
-        # 5. Close apps
+        # 5. Close apps (single or several: "close notepad and browser")
         m = re.match(r"^(?:close|kill|exit|terminate|stop app)\s+(.+)$", q, re.IGNORECASE)
         if m:
+            targets = self._split_targets(m.group(1))
+            if len(targets) > 1:
+                oks: List[bool] = []
+                msgs: List[str] = []
+                for t in targets:
+                    ok_i, msg_i, _alts_i = self.close_app(t)
+                    oks.append(ok_i)
+                    msgs.append(msg_i)
+                return done(all(oks), " ".join(msgs), "close_app")
             ok, msg, alts = self.close_app(m.group(1).strip())
             return done(ok, msg, "close_app", alts)
 
-        # 6. Open apps / folders
+        # 6. Open apps / folders (single or several: "open notepad and calculator")
         m = re.match(r"^(?:open|launch|start|run app)\s+(.+)$", q, re.IGNORECASE)
         if m:
+            targets = self._split_targets(m.group(1))
+            if len(targets) > 1:
+                oks = []
+                msgs = []
+                for t in targets:
+                    ok_i, msg_i, _alts_i = self.launch_app(t)
+                    oks.append(ok_i)
+                    msgs.append(msg_i)
+                return done(all(oks), " ".join(msgs), "open_app")
             ok, msg, alts = self.launch_app(m.group(1).strip())
             return done(ok, msg, "open_app", alts)
 
@@ -5557,6 +6230,12 @@ class Engine:
         if re.search(r"\b(screenshot|screen capture|capture screen|snapshot)\b", low):
             ok, msg = self.screenshot()
             return done(ok, msg, "screenshot")
+
+        # 10.5 Activity log ("show logs" / "what did you hear recently")
+        if re.fullmatch(
+            r"(?:show|open|view|read|check)?\s*(?:activity|execution|voice|command)?\s*logs?|"
+            r"(?:what|how)\s+(?:have|did)\s+you\s+(?:done|run|hear)(?:\s+recently)?", low):
+            return done(True, self.activity_log_text(), "logs")
 
         # 11.5 Bare known place name (e.g. "desktop", "downloads", "projects")
         key = re.sub(r"[^a-z0-9]+", " ", low).strip()
@@ -5613,6 +6292,20 @@ def _asset(name: str) -> Path:
     return base / "assets" / name
 
 
+def _virtual_screen_rect() -> Tuple[int, int, int, int]:
+    """Virtual desktop bounds across all monitors (negative coords included)."""
+    try:
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+
+
 class Equalizer:
     """Small tkinter canvas drawing 5 animated bars (no external deps)."""
 
@@ -5659,6 +6352,9 @@ class EdithApp:
         self.root = tk.Tk()
         self.root.title("EDITH")
         self.root.configure(bg=BG)
+        # Borderless bubble: Windows can never Aero-Snap / split the screen when
+        # it is dragged. Drag it from the top strip; the icon toggles it.
+        self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         try:
             self.root.attributes("-alpha", 0.97)
@@ -5672,11 +6368,13 @@ class EdithApp:
                 self.root.iconbitmap(str(icon))
             except Exception:
                 pass
-        w, h = 720, 134
-        x = (self.root.winfo_screenwidth() - w) // 2
-        y = self.root.winfo_screenheight() - h - 64
-        self._default_x, self._default_bottom = x, y + h
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self._bubble_w, self._bubble_h = 720, 134
+        vx, vy, vw, vh = _virtual_screen_rect()
+        x = vx + (vw - self._bubble_w) // 2
+        y = vy + vh - self._bubble_h - 64
+        self._default_x, self._default_bottom = x, y + self._bubble_h
+        self._bubble_pos = [x, y]
+        self.root.geometry(f"{self._bubble_w}x{self._bubble_h}+{x}+{y}")
         self.root.resizable(False, False)
 
         self.ui_q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
@@ -5684,23 +6382,43 @@ class EdithApp:
         self.always_on_top = bool(self.engine.config.get("always_on_top", True))
         self.root.attributes("-topmost", self.always_on_top)
         self.engine.before_typing = self._before_typing
-        self.voice_enabled = bool(self.engine.config.get("voice_enabled", True))
+        self.voice_enabled = bool(self.engine.config.get("voice_enabled", False))
         self.speaker = Speaker(on_state=lambda s: self.ui_q.put(("voice_state", s)),
                                config=self.engine.config)
         self.engine.on_voice_change = lambda: self.speaker.configure(self.engine.config)
+        self.engine.on_mic_change = lambda: self.ui_q.put(("mic_changed", None))
+        self.engine.wake_info = self._wake_info
         self.stt = LocalSTT(str(self.engine.config.get("whisper_model", "base")))
+        # Warm the speech worker at startup so the first "hi Edith" is fast.
+        threading.Thread(target=self.stt.preload, daemon=True,
+                         name="edith-stt-preload").start()
         self.recording = False
         self._record_stop = threading.Event()
         self._partial_busy = threading.Event()
         self._busy = 0
         self._speaking = False
+        self._pending_listen = False
         self._wake_pause = threading.Event()
         self._wake_listener: Optional[WakeWordListener] = None
         self._last_reminder_check = 0.0
         self._auto_hidden = False
         self.chip_buttons: List[Any] = []
+        self._icon_win = None
+        self._icon_cv = None
+        self._icon_text = None
+        self._icon_dot = None
+        self._icon_ring = None
+        self._icon_drag = None
+        self._icon_pos = [0, 0]
+        self.caption_visible = bool(self.engine.config.get("caption_visible", False))
+        self._restore_bubble_pos()
 
         self._build()
+        self._build_icon()
+        if self.caption_visible:
+            self._open_caption(save=False)
+        else:
+            self._show_icon_only(save=False)
         self._set_status("idle")
         self.hotkey = GlobalHotkey(lambda: self.ui_q.put(("toggle", None)))
         self.hotkey.start()
@@ -5721,20 +6439,73 @@ class EdithApp:
             self._hotkeys.append(hk_dic)
         except Exception:
             pass
-        if self.engine.config.get("wake_word_enabled", True) and self.stt.available():
-            try:
-                self._wake_listener = WakeWordListener(
-                    self.stt, str(self.engine.config.get("wake_word") or "hi edith"),
-                    lambda rest: self.ui_q.put(("wake", rest)), self._wake_pause)
-                self._wake_listener.start()
-            except Exception:
-                self._wake_listener = None
+        self._start_wake_listener()
         self.root.protocol("WM_DELETE_WINDOW", self._quit)
         self.root.bind("<Escape>", lambda _e: self._on_escape())
         self.root.after(40, self._pump)
         self.root.after(33, self._animate)
         self.root.after(2000, self._keep_on_top)
         self.root.after(250, self._greet)
+
+    @staticmethod
+    def _as_int(val: Any) -> Optional[int]:
+        try:
+            if val is None or str(val).strip() == "":
+                return None
+            return int(float(val))
+        except Exception:
+            return None
+
+    def _restore_bubble_pos(self) -> None:
+        x = self._as_int(self.engine.config.get("bubble_x"))
+        y = self._as_int(self.engine.config.get("bubble_y"))
+        if x is None or y is None:
+            return
+        vx, vy, vw, vh = _virtual_screen_rect()
+        x = max(vx, min(x, vx + max(0, vw - self._bubble_w)))
+        y = max(vy, min(y, vy + max(0, vh - self._bubble_h)))
+        self._bubble_pos = [x, y]
+        self.root.geometry(f"{self._bubble_w}x{self._bubble_h}+{x}+{y}")
+
+    def _wake_info(self) -> Dict[str, Any]:
+        info: Dict[str, Any] = {
+            "enabled": bool(self.engine.config.get("wake_word_enabled", True)),
+            "alive": False,
+            "device": "",
+            "last_heard": "",
+            "last_error": "",
+            "model_ready": bool(self.stt.ready),
+            "backend": getattr(self.stt, "backend", ""),
+        }
+        listener = self._wake_listener
+        if listener is not None:
+            try:
+                info.update(listener.status())
+            except Exception:
+                pass
+        elif info["enabled"]:
+            if not self.stt.available():
+                info["last_error"] = "local Whisper model or Python not found"
+        return info
+
+    def _start_wake_listener(self) -> None:
+        if self._wake_listener is not None:
+            try:
+                self._wake_listener.stop()
+                self._wake_listener.join(timeout=1.0)
+            except Exception:
+                pass
+            self._wake_listener = None
+        if not self.engine.config.get("wake_word_enabled", True) or not self.stt.available():
+            return
+        try:
+            self._wake_listener = WakeWordListener(
+                self.stt, str(self.engine.config.get("wake_word") or "hi edith"),
+                lambda rest: self.ui_q.put(("wake", rest)), self._wake_pause,
+                mic_device=str(self.engine.config.get("mic_device") or ""))
+            self._wake_listener.start()
+        except Exception:
+            self._wake_listener = None
 
     # -- layout ----------------------------------------------------------
     def _build(self) -> None:
@@ -5752,6 +6523,10 @@ class EdithApp:
         self.msg = tk.Label(top, text="Ready. Give me a command or press MIC.", bg=PANEL, fg=TEXT,
                             font=("Segoe UI", 10), anchor="w", justify="left", wraplength=470)
         self.msg.pack(side="left", fill="x", expand=True, padx=(10, 6))
+        self.min_btn = tk.Button(top, text="–", command=self._minimize_to_icon, font=("Segoe UI", 10, "bold"),
+                                 bg="#161a22", fg="#94a3b8", activebackground="#232936",
+                                 activeforeground=TEXT, relief="flat", bd=0, width=3, cursor="hand2")
+        self.min_btn.pack(side="left", padx=(0, 4))
         self.mic_btn = tk.Button(top, text="MIC", command=self._toggle_mic, font=("Segoe UI", 9, "bold"),
                                  bg="#161a22", fg="#94a3b8", activebackground="#232936",
                                  activeforeground=TEXT, relief="flat", bd=0, width=5, cursor="hand2")
@@ -5780,6 +6555,173 @@ class EdithApp:
         for widget in (top, self.msg, self.eq.cv):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
+            widget.bind("<ButtonRelease-1>", self._drag_end)
+        # Clicking anywhere in the borderless bubble activates it for typing.
+        self.root.bind("<Button-1>", lambda _e: self._activate_self(focus_entry=False), add="+")
+
+    def _build_icon(self) -> None:
+        """Small always-on-top floating E icon that opens/hides the caption."""
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.title("EDITH")
+        win.overrideredirect(True)
+        try:
+            win.attributes("-topmost", True)
+            win.attributes("-alpha", 0.97)
+        except Exception:
+            pass
+        win.configure(bg=BG)
+        cv = tk.Canvas(win, width=50, height=50, bg=BG, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack()
+        # soft dark circle with accent ring and a status dot
+        cv.create_oval(2, 2, 48, 48, fill=PANEL, outline=BORDER, width=2)
+        ring = cv.create_oval(5, 5, 45, 45, fill="#111722", outline=BORDER, width=1)
+        txt = cv.create_text(25, 24, text="E", fill=TEXT, font=("Segoe UI", 16, "bold"))
+        dot = cv.create_oval(35, 35, 45, 45, fill=DIM, outline=PANEL)
+        cv.bind("<ButtonPress-1>", self._icon_press)
+        cv.bind("<B1-Motion>", self._icon_motion)
+        cv.bind("<ButtonRelease-1>", self._icon_release)
+        self._icon_win = win
+        self._icon_cv = cv
+        self._icon_text = txt
+        self._icon_dot = dot
+        self._icon_ring = ring
+        self._icon_pos = list(self._initial_icon_pos())
+        win.geometry(f"50x50+{self._icon_pos[0]}+{self._icon_pos[1]}")
+
+    def _initial_icon_pos(self) -> Tuple[int, int]:
+        vx, vy, vw, vh = _virtual_screen_rect()
+        x = self._as_int(self.engine.config.get("icon_x"))
+        y = self._as_int(self.engine.config.get("icon_y"))
+        if x is None or y is None:
+            x = vx + vw - 70
+            y = vy + vh - 170
+        x = max(vx, min(x, vx + max(0, vw - 50)))
+        y = max(vy, min(y, vy + max(0, vh - 50)))
+        return x, y
+
+    def _icon_press(self, e) -> None:
+        if self._icon_win is None:
+            return
+        self._icon_drag = [e.x_root, e.y_root,
+                           self._icon_win.winfo_x(), self._icon_win.winfo_y(), False]
+
+    def _icon_motion(self, e) -> None:
+        if not self._icon_drag or self._icon_win is None:
+            return
+        sx, sy, wx, wy, _moved = self._icon_drag
+        dx, dy = e.x_root - sx, e.y_root - sy
+        if abs(dx) + abs(dy) > 4:
+            self._icon_drag[4] = True
+        vx, vy, vw, vh = _virtual_screen_rect()
+        nx = max(vx, min(wx + dx, vx + max(0, vw - 50)))
+        ny = max(vy, min(wy + dy, vy + max(0, vh - 50)))
+        self._icon_pos = [nx, ny]
+        self._icon_win.geometry(f"50x50+{nx}+{ny}")
+
+    def _icon_release(self, _e=None) -> None:
+        drag = self._icon_drag
+        self._icon_drag = None
+        if drag and drag[4]:
+            self.engine._update_config(icon_x=self._icon_pos[0], icon_y=self._icon_pos[1])
+        else:
+            self._toggle_caption()
+
+    def _update_icon_status(self, state: str) -> None:
+        if self._icon_dot is None or self._icon_text is None:
+            return
+        styles = {
+            "idle": (DIM, TEXT),
+            "listening": (GREEN, GREEN),
+            "thinking": (ACCENT, ACCENT),
+            "typing": (BLUE, BLUE),
+            "speaking": (BLUE, BLUE),
+            "dictation": (GREEN, GREEN),
+        }
+        dot, txt = styles.get(state, styles["idle"])
+        try:
+            self._icon_dot.configure(fill=dot)
+            self._icon_text.configure(fill=txt)
+        except Exception:
+            pass
+
+    def _open_caption(self, save: bool = False) -> None:
+        self.caption_visible = True
+        if self._icon_ring is not None:
+            try:
+                self._icon_cv.itemconfigure(self._icon_ring, outline=ACCENT)
+            except Exception:
+                pass
+        if self._icon_win is not None:
+            try:
+                self._icon_win.deiconify()
+                if self.always_on_top:
+                    self._icon_win.attributes("-topmost", True)
+                self._icon_win.lift()
+            except Exception:
+                pass
+        self._bubble_pos = [max(_virtual_screen_rect()[0], self._bubble_pos[0]),
+                            max(_virtual_screen_rect()[1], self._bubble_pos[1])]
+        try:
+            self.root.geometry(f"{self._bubble_w}x{self._bubble_h}+{self._bubble_pos[0]}+{self._bubble_pos[1]}")
+            if self.root.state() == "withdrawn":
+                self.root.deiconify()
+            if self.always_on_top:
+                self.root.attributes("-topmost", True)
+            self.root.lift()
+        except Exception:
+            pass
+        if save:
+            self.engine._update_config(caption_visible=True)
+
+    def _show_icon_only(self, save: bool = False) -> None:
+        self.caption_visible = False
+        if self._icon_ring is not None:
+            try:
+                self._icon_cv.itemconfigure(self._icon_ring, outline=BORDER)
+            except Exception:
+                pass
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        if self._icon_win is not None:
+            try:
+                self._icon_win.deiconify()
+                if self.always_on_top:
+                    self._icon_win.attributes("-topmost", True)
+                self._icon_win.lift()
+            except Exception:
+                pass
+        if save:
+            self.engine._update_config(caption_visible=False)
+
+    def _minimize_to_icon(self) -> None:
+        self._show_icon_only(save=True)
+
+    def _toggle_caption(self) -> None:
+        if self.caption_visible and self.root.state() != "withdrawn":
+            self._show_icon_only(save=True)
+        else:
+            self._open_caption(save=True)
+            self._activate_self(focus_entry=True)
+
+    def _activate_self(self, focus_entry: bool = False) -> None:
+        """Bring this borderless window to the OS foreground so keys reach it."""
+        try:
+            hwnd = int(self.root.winfo_id() or 0)
+            par = int(user32.GetParent(hwnd) or 0) if hwnd else 0
+            target = par or hwnd
+            if target:
+                Engine._force_foreground(target)
+        except Exception:
+            pass
+        try:
+            self.root.focus_force()
+            if focus_entry:
+                self.entry.focus_set()
+        except Exception:
+            pass
 
     def _show_placeholder(self) -> None:
         if not self.entry.get():
@@ -5795,7 +6737,17 @@ class EdithApp:
         self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
 
     def _drag_move(self, e) -> None:
-        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+        vx, vy, vw, vh = _virtual_screen_rect()
+        h = max(self._bubble_h, self.root.winfo_height())
+        nx = e.x_root - self._dx
+        ny = e.y_root - self._dy
+        nx = max(vx, min(nx, vx + max(0, vw - self._bubble_w)))
+        ny = max(vy, min(ny, vy + max(0, vh - h)))
+        self._bubble_pos = [nx, ny]
+        self.root.geometry(f"+{nx}+{ny}")
+
+    def _drag_end(self, _e=None) -> None:
+        self.engine._update_config(bubble_x=self._bubble_pos[0], bubble_y=self._bubble_pos[1])
 
     # -- helpers ---------------------------------------------------------
     def _greet(self) -> None:
@@ -5810,13 +6762,115 @@ class EdithApp:
         self._speak_text(text)
 
     def _speak_text(self, text: str) -> None:
-        self.voice_enabled = bool(self.engine.config.get("voice_enabled", True))
+        self.voice_enabled = bool(self.engine.config.get("voice_enabled", False))
+        if self.recording:
+            # Never talk while the microphone is listening for a command.
+            self._refresh_wake_pause()
+            return
         if self.voice_enabled and text:
             self._speaking = True
             self._refresh_wake_pause()
             self.speaker.speak(text)
         else:
             self._refresh_wake_pause()
+
+    def _listen_after_prompt(self) -> None:
+        """Say 'Yes?' (if voice is on), then open the mic once speech has finished."""
+        self._pending_listen = True
+        self._speak_text("Yes?")
+        if not self._speaking:
+            # Voice is off: listen immediately.
+            self._pending_listen = False
+            self._toggle_mic()
+        else:
+            self.root.after(4500, self._pending_listen_timeout)
+
+    def _pending_listen_timeout(self) -> None:
+        if self._pending_listen and not self.recording and not self._speaking:
+            self._pending_listen = False
+            self._toggle_mic()
+
+    def _try_pending_listen(self) -> None:
+        if self.recording or not self._pending_listen:
+            return
+        if self._speaking:
+            self.root.after(200, self._try_pending_listen)
+            return
+        self._pending_listen = False
+        self._toggle_mic()
+
+    # First words that look like a real command (used only to decide whether to
+    # speak an immediate "Opening.../Checking..." acknowledgement).
+    ACK_STARTS = {
+        "open", "launch", "start", "run", "close", "kill", "exit", "terminate",
+        "stop", "type", "write", "dictate", "enter", "go", "navigate", "take",
+        "show", "find", "locate", "search", "create", "make", "list", "set",
+        "turn", "play", "pause", "resume", "next", "previous", "volume", "mute",
+        "unmute", "minimize", "maximize", "restore", "snap", "switch", "focus",
+        "click", "press", "tap", "tell", "remind", "remember", "forget", "what",
+        "who", "when", "where", "why", "how", "time", "date", "battery", "cpu",
+        "ram", "memory", "system", "status", "diagnostics", "help", "mic",
+        "voice", "wake", "speak", "use", "read", "repeat", "do", "screenshot",
+        "lock", "shutdown", "restart", "sleep", "refresh", "add", "cancel",
+        "clear", "delete", "remove", "copy", "move", "rename", "save", "print",
+        "zoom", "controls", "logs", "activity", "ai", "ask", "check", "version",
+        "spell", "introduce", "new", "reload", "back", "forward", "up", "down",
+        "empty", "dictation", "window", "windows",
+    }
+    # Stray acknowledgements / filler picked up from background speech. These are
+    # never executed as commands (they caused bogus "Working on it..." replies).
+    NOISE_UTTERANCES = {
+        "good", "yeah", "yep", "yes", "no", "nope", "okay", "ok", "alright",
+        "all right", "thank you", "thanks", "thank you very much", "hmm", "huh",
+        "um", "uh", "sorry", "please", "cool", "nice", "great", "fine", "sure",
+        "right", "what", "nothing", "never mind", "nevermind", "i dont know",
+        "i don't know", "you know", "i think so", "maybe", "whatever",
+    }
+
+    @classmethod
+    def _is_noise_utterance(cls, text: str) -> bool:
+        s = re.sub(r"[^a-z' ]+", " ", (text or "").lower())
+        s = re.sub(r"\s+", " ", s).strip()
+        return not s or s in cls.NOISE_UTTERANCES
+
+    def _submit_voice(self, text: str) -> None:
+        """Route a voice transcript; ignore stray acknowledgements/noise words."""
+        if self._is_noise_utterance(text):
+            try:
+                record_activity("ignored", source="voice", input=str(text)[:300],
+                                reason="not a command")
+            except Exception:
+                pass
+            self._set_status("idle")
+            msg = "I didn't catch a command. Please say it again."
+            self._set_msg(msg, "#fbbf24")
+            self._speak_text(msg)
+            return
+        self._submit(text, from_voice=True)
+
+    @classmethod
+    def _ack_for(cls, text: str) -> str:
+        """Short spoken/visible acknowledgement before a voice command runs."""
+        t = Engine._normalize_command(text).strip()
+        low = t.lower()
+        first = re.split(r"\s+", low)[0].strip(" .!?,") if low else ""
+        if first not in cls.ACK_STARTS:
+            # Unrecognised free-form text: don't claim "Working on it..."; the
+            # engine will immediately answer with a clear "didn't understand".
+            return ""
+        m = re.match(r"^(?:open|launch|start|run(?:\s+app)?)\s+(.+)$", low)
+        if m and not re.match(r"^(?:and\s+)?(?:type|write|send)\b", m.group(1)):
+            return f"Opening {m.group(1).strip(' .')}..."
+        m = re.match(r"^(?:close|kill|exit|terminate|stop\s+app)\s+(.+)$", low)
+        if m:
+            return f"Closing {m.group(1).strip(' .')}..."
+        if re.search(r"\b(go\s+to|navigate|take\s+me|show\s+me)\b", low):
+            return "Going there..."
+        if re.match(r"^(?:type|write|dictate|enter\s+text)\b", low):
+            return "Typing that now..."
+        if re.match(r"^(?:what|who|when|where|why|how|tell|time|date|battery|cpu|ram|system|status|mic)\b", low):
+            return "Checking..."
+        return "Working on it..."
 
     def _refresh_wake_pause(self) -> None:
         if self.recording or self._busy > 0 or self._speaking:
@@ -5833,28 +6887,27 @@ class EdithApp:
         self._refresh_wake_pause()
 
     def _show_bubble(self) -> None:
-        if self.root.state() == "withdrawn":
-            self.root.deiconify()
-            if self.always_on_top:
-                try:
-                    self.root.attributes("-topmost", True)
-                except Exception:
-                    pass
-            self.root.lift()
+        self._open_caption(save=False)
 
     def _resize_bubble(self, extra_lines: int) -> None:
         """Grow the bubble upward for wrapped replies (bottom edge stays put)."""
         extra = max(0, min(6, extra_lines))
         h = 134 + extra * 18
+        prev_h = self._bubble_h
+        self._bubble_h = h
         try:
-            cur_h = self.root.winfo_height()
-            if cur_h > 1 and self.root.state() != "withdrawn":
+            if self.root.state() != "withdrawn":
                 x = self.root.winfo_x()
-                bottom = self.root.winfo_y() + cur_h
+                cur_h = self.root.winfo_height()
+                bottom = self.root.winfo_y() + max(prev_h, cur_h if cur_h > 1 else prev_h)
+                y = bottom - h
             else:
-                x, bottom = self._default_x, self._default_bottom
-            y = max(0, bottom - h)
-            self.root.geometry(f"720x{h}+{x}+{y}")
+                x, y = self._bubble_pos
+            vx, vy, vw, vh = _virtual_screen_rect()
+            x = max(vx, min(x, vx + max(0, vw - self._bubble_w)))
+            y = max(vy, min(y, vy + max(0, vh - h)))
+            self._bubble_pos = [x, y]
+            self.root.geometry(f"{self._bubble_w}x{h}+{x}+{y}")
         except Exception:
             pass
 
@@ -5878,13 +6931,18 @@ class EdithApp:
         text, color = styles.get(state, styles["idle"])
         self._ui_state = state
         self.status_dot.configure(text=text, fg=color)
+        self._update_icon_status(state)
 
     def _keep_on_top(self) -> None:
-        """Re-assert topmost so the bubble stays above other app windows."""
-        if self.always_on_top and self.root.state() != "withdrawn":
+        """Re-assert topmost so the bubble/icon stays above other windows."""
+        if self.always_on_top:
             try:
-                self.root.attributes("-topmost", True)
-                self.root.lift()
+                if self.root.state() != "withdrawn":
+                    self.root.attributes("-topmost", True)
+                    self.root.lift()
+                if self._icon_win is not None and self._icon_win.state() != "withdrawn":
+                    self._icon_win.attributes("-topmost", True)
+                    self._icon_win.lift()
             except Exception:
                 pass
         self.root.after(2000, self._keep_on_top)
@@ -5938,29 +6996,46 @@ class EdithApp:
         self.entry.delete(0, "end")
         self._submit(text)
 
-    def _submit(self, text: str) -> None:
+    def _submit(self, text: str, from_voice: bool = False) -> None:
         text = text.strip()
         if not text:
             return
         self._clear_chips()
-        self._set_msg(f'"{text}"', TEXT)
+        ack = self._ack_for(text) if from_voice else ""
+        if ack:
+            # Immediate feedback: acknowledge what we are about to do, then run it.
+            self._set_msg(ack, BLUE)
+            self._speak_text(ack)
+            try:
+                record_activity("ack", source="voice", text=ack, command=text)
+            except Exception:
+                pass
+        else:
+            self._set_msg(f'"{text}"', TEXT)
         self.eq.set_state("thinking")
         self._set_status("thinking")
         self._begin_busy()
+        source = "voice" if from_voice else "text"
 
         def worker() -> None:
             try:
                 # Engine calls before_typing() itself whenever it is about to
                 # type, so EDITH gets out of the way for local AND AI actions.
-                res = self.engine.process(text, progress_cb=lambda s: self.ui_q.put(("progress", s)))
+                res = self.engine.process(text, progress_cb=lambda s: self.ui_q.put(("progress", s)),
+                                          source=source)
+                res["_voice"] = from_voice
+                res["_heard"] = text
                 self.ui_q.put(("result", res))
             except Exception as exc:
                 try:
                     record_crash_event("task_exception", traceback.format_exc()[-1500:])
+                    record_activity("error", source=source, input=text,
+                                    detail=f"task_exception: {exc}")
                 except Exception:
                     pass
                 self.ui_q.put(("result", {"ok": False, "response": f"Local error: {exc}",
-                                          "options": None, "option_commands": None}))
+                                          "options": None, "option_commands": None,
+                                          "_voice": from_voice, "_heard": text}))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -5990,7 +7065,6 @@ class EdithApp:
     def _toggle_dictation(self) -> None:
         self.engine.dictation = not bool(self.engine.dictation)
         if self.engine.dictation:
-            self._show_bubble()
             self._set_msg("Dictation on (Ctrl+Alt+D toggles). Press MIC or Ctrl+Alt+Space and speak; "
                           "I'll type it into the active window.", GREEN)
             self._set_status("dictation")
@@ -6009,7 +7083,18 @@ class EdithApp:
                 f"Local speech model missing ({self.stt.model_path()}) or Python not found. Typing still works.",
                 DIM)
             return
-        self._show_bubble()
+        if self._speaking:
+            # Speaker must be off while listening: wait for the current line to end.
+            self._pending_listen = True
+            self._set_msg("Finishing speech, then listening...", BLUE)
+            self.root.after(200, self._try_pending_listen)
+            return
+        # Drop anything still queued for the speaker before opening the mic.
+        self._pending_listen = False
+        try:
+            self.speaker.stop()
+        except Exception:
+            pass
         self.recording = True
         self._record_stop.clear()
         self._partial_busy.clear()
@@ -6074,7 +7159,8 @@ class EdithApp:
             limit = float(self.engine.config.get("long_speech_seconds", 120) or 120)
             ok = record_wav(tmp_path, max_seconds=limit, initial_timeout=6.0,
                             silence_hold=1.25, stop_event=self._record_stop,
-                            on_progress=self._partial_progress)
+                            on_progress=self._partial_progress,
+                            mic_device=str(self.engine.config.get("mic_device") or ""))
             if not ok:
                 self.ui_q.put(("voice_result", ""))
                 return
@@ -6128,29 +7214,30 @@ class EdithApp:
                     if self.root.state() == "withdrawn":
                         # Remember what the user was looking at before EDITH came up.
                         self.engine.note_foreground()
-                        self.root.deiconify()
-                        if self.always_on_top:
-                            self.root.attributes("-topmost", True)
-                        self.root.lift()
-                        self.root.focus_force()
-                        self.entry.focus_set()
+                        self._toggle_caption()
+                        self._activate_self(focus_entry=True)
                     else:
                         self._hide()
                 elif kind == "mic_toggle":
                     self._toggle_mic()
                 elif kind == "dictation_toggle":
                     self._toggle_dictation()
+                elif kind == "mic_changed":
+                    self._start_wake_listener()
                 elif kind == "wake":
                     rest = str(data or "").strip()
-                    self._show_bubble()
+                    # Pop the caption open on wake so the feedback is visible even
+                    # when it was hidden behind the small E icon.
+                    if self.root.state() == "withdrawn":
+                        self._open_caption(save=False)
                     if not rest:
                         if not self.recording:
                             self._set_msg("Yes? Listening...", GREEN)
-                            self._toggle_mic()
+                            self._listen_after_prompt()
                     elif self.engine.dictation:
                         self._dictate(rest)
                     else:
-                        self._submit(rest)
+                        self._submit_voice(rest)
                 elif kind == "hide_sync":
                     if self.root.state() != "withdrawn":
                         self.root.withdraw()
@@ -6178,25 +7265,38 @@ class EdithApp:
                         self._refresh_wake_pause()
                         if self._ui_state == "speaking":
                             self._set_status("idle")
+                        if self._pending_listen and not self.recording and self._busy == 0:
+                            self._pending_listen = False
+                            self._toggle_mic()
                 elif kind == "result":
                     if self._auto_hidden:
                         self._auto_hidden = False
                         if self.root.state() == "withdrawn":
-                            self.root.deiconify()
-                            if self.always_on_top:
-                                self.root.attributes("-topmost", True)
-                            self.root.lift()
+                            self._open_caption(save=False)
+                    voice_in = bool(data.get("_voice"))
+                    heard = str(data.get("_heard") or "")
                     resp = str(data.get("response", ""))
+                    action = str(data.get("action") or "")
+                    ok = bool(data.get("ok"))
+                    if voice_in and not ok and action in ("conversation", "empty", "ai_error"):
+                        resp = f'I heard "{heard}" but didn\'t understand it. Please repeat.'
                     opts = data.get("options") or None
                     if opts:
                         cmds = data.get("option_commands") or None
                         self._show_chips(list(opts), list(cmds) if cmds else None)
-                    self._set_msg(resp, TEXT if data.get("ok") else "#fbbf24")
+                    self._set_msg(resp, TEXT if ok else "#fbbf24")
                     self.eq.set_state("idle")
                     self._set_status("idle")
-                    if data.get("action") != "dictation_type":
+                    if action != "dictation_type":
                         self._say(resp)
-                    if data.get("action") == "dictation":
+                    if action == "voice" and not self.engine.config.get("voice_enabled", False):
+                        try:
+                            self.speaker.stop()
+                        except Exception:
+                            pass
+                        self._speaking = False
+                        self._refresh_wake_pause()
+                    if action == "dictation":
                         self._set_status("idle" if not self.engine.dictation else "dictation")
                     self._end_busy()
                 elif kind == "voice_result":
@@ -6205,14 +7305,33 @@ class EdithApp:
                     self.mic_btn.configure(text="MIC", fg="#94a3b8")
                     self.eq.set_state("idle")
                     self._refresh_wake_pause()
-                    text = str(data or "").strip()
-                    if text and self.engine.dictation:
+                    raw_text = str(data or "").strip()
+                    text = raw_text
+                    wake_only = False
+                    if text:
+                        rest = WakeWordListener.parse(text)
+                        if rest is not None:
+                            wake_only = rest == ""
+                            text = rest
+                    try:
+                        record_activity("stt", source="mic", text=raw_text[:300],
+                                        command=text[:300])
+                    except Exception:
+                        pass
+                    if self.root.state() == "withdrawn":
+                        self._open_caption(save=False)
+                    if wake_only and not text:
+                        self._set_msg("Yes? Listening...", GREEN)
+                        self._listen_after_prompt()
+                    elif text and self.engine.dictation:
                         self._dictate(text)
                     elif text:
-                        self._submit(text)
+                        self._submit_voice(text)
                     else:
                         self._set_status("idle")
-                        self._set_msg("I didn't catch any speech. Try again.", DIM)
+                        msg = "I didn't hear anything. Please say 'hi Edith' and try again."
+                        self._set_msg(msg, "#fbbf24")
+                        self._speak_text(msg)
                 elif kind == "voice_error":
                     self.recording = False
                     self._record_stop.clear()
@@ -6220,13 +7339,17 @@ class EdithApp:
                     self.eq.set_state("idle")
                     self._set_status("idle")
                     self._refresh_wake_pause()
+                    try:
+                        record_activity("error", source="voice", detail=str(data))
+                    except Exception:
+                        pass
                     self._set_msg(f"Microphone/speech unavailable: {data}. Typing still works.", "#fbbf24")
         except queue.Empty:
             pass
         self.root.after(40, self._pump)
 
     def _hide(self) -> None:
-        self.root.withdraw()
+        self._show_icon_only(save=True)
 
     def _quit(self) -> None:
         try:
@@ -6242,7 +7365,7 @@ class EdithApp:
             self._record_stop.set()
             for hk in getattr(self, "_hotkeys", []):
                 hk.stop()
-            self.speaker.stop()
+            self.speaker.shutdown()
             self.stt.close()
         except Exception:
             pass
@@ -6273,6 +7396,10 @@ def run_selftest() -> int:
         ("open smd", "open_app", False),
         ("open crom", "open_app", True),  # fuzzy -> chrome
         ("close notepad", "close_app", True),
+        ("close notepad and chrome", "close_app", True),
+        ("close notepad and browser", "close_app", True),
+        ("open notepad and calculator", "open_app", True),
+        ("show logs", "logs", True),
         ("close explorer", "close_app", False),
         ("close *", "close_app", False),
         ("close cmd", "close_app", True),
@@ -6385,6 +7512,13 @@ def run_selftest() -> int:
         ("what's new", "updates", True),
         ("crash report", "crash_report", True),
         ("clear crash log", "crash_report", True),
+        # microphone / wake-word diagnostics and selection
+        ("mic status", "mic", True),
+        ("list microphone", "mic", True),
+        ("list microphones", "mic", True),
+        ("why is wake word not working", "mic", True),
+        ("wake word off", "mic", True),
+        ("wake word on", "mic", True),
         # voices
         ("use male voice", "voice", True),
         ("use female voice", "voice", True),
@@ -6439,6 +7573,25 @@ def run_selftest() -> int:
     assert WakeWordListener.parse("hey edith, what time is it") == "what time is it"
     assert WakeWordListener.parse("hey edith") == ""
     assert WakeWordListener.parse("hello there") is None
+    assert WakeWordListener.parse("hi edit open notepad") == "open notepad"
+    assert WakeWordListener.parse("hi eddie") == ""
+    assert WakeWordListener.parse("e d i t h what time is it") == "what time is it"
+    assert WakeWordListener.parse("hi there edith") == ""
+    assert WakeWordListener.parse("okay edith open calc") == "open calc"
+    assert WakeWordListener.parse("um hi edith") == ""
+    assert WakeWordListener.parse("edit this file") is None
+    assert WakeWordListener.parse("Hi Edith, open note pad.") == "open note pad"
+    # Whisper mis-hearings of "hi edith" still wake when a command follows.
+    assert WakeWordListener.parse("I edit close mode pad and browser.") == "close mode pad and browser"
+    assert WakeWordListener.parse("I eat its open note pad.") == "open note pad"
+    assert WakeWordListener.parse("I edit.") is None
+    assert WakeWordListener.parse("I edit files in vs code") is None
+    assert _is_virtual_mic_name("Virtual Mic (Virtual Mic for AudioRelay)")
+    assert _is_virtual_mic_name("Stereo Mix (Realtek Audio)")
+    assert not _is_virtual_mic_name("Microphone (Realtek(R) Audio)")
+    assert DEFAULT_CONFIG["voice_enabled"] is False
+    assert DEFAULT_CONFIG["voice_pitch"] == 0
+    assert DEFAULT_CONFIG["caption_visible"] is False
     assert web_url_for("github.com") == "https://github.com"
     assert web_url_for("youtube") == "https://www.youtube.com"
     assert web_url_for("notes.txt") is None
