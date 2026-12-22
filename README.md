@@ -94,8 +94,8 @@ flowchart LR
 |---|---|
 | OS | Windows 10/11 (uses Win32 APIs, SAPI/OneCore, Tkinter) |
 | Python | 3.10+ for running from source; tested on Python 3.13 |
-| Packages | `psutil`, `pywin32` (SAPI/OneCore voices), `PyAudio` (mic); `PyInstaller` only for building |
-| Optional (recommended) | `edge-tts` >= 7.4.2 + `ffmpeg`/`ffplay` for the smooth neural voice (default `auto` falls back to local voices if unavailable) |
+| Packages | `python -m pip install -r requirements.txt` (`psutil`, `pywin32`, `PyAudio`, `faster-whisper`, `edge-tts`); `pyinstaller` only for building |
+| Optional (recommended) | `ffmpeg`/`ffplay` on PATH for the smooth neural voice (default `auto` falls back to local Windows voices if unavailable) |
 | Speech-to-text | Fast CPU engine `faster-whisper` (recommended, model cached at `%USERPROFILE%\.cache\whisper\models--Systran--faster-whisper-base.en`), or local Whisper model at `%USERPROFILE%\.cache\whisper\<model>.pt` |
 | Build | `python build.py` (one-folder) or `python build.py --onefile` |
 
@@ -105,25 +105,62 @@ The built `dist\EDITH\EDITH.exe` bundles Tkinter, psutil, PyAudio and pywin32 SA
 
 ## Quick Start
 
+### Run from GitHub on a fresh Windows PC
+
+1. **Install prerequisites:** [Python 3.10+](https://www.python.org/downloads/windows/) (tick **“Add python.exe to PATH”**) and [Git](https://git-scm.com/download/win). Optional: [ffmpeg](https://ffmpeg.org/download.html) on PATH for the neural voice.
+2. **Clone the repo:**
+   ```powershell
+   git clone https://github.com/manjunath-27-idea/EDITH.git
+   cd EDITH
+   ```
+3. **(Recommended) create a virtual environment:**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+   If PowerShell blocks the activation script, run `Set-ExecutionPolicy -Scope Process RemoteSigned` first, or skip the venv.
+4. **Install dependencies:**
+   ```powershell
+   python -m pip install --upgrade pip
+   python -m pip install -r requirements.txt
+   ```
+5. **Verify the install:**
+   ```powershell
+   python edith.py --selftest       # 156 checks, no side effects
+   python edith.py --test-voice     # check local voice output
+   ```
+6. **Run EDITH:**
+   ```powershell
+   python edith.py
+   ```
+   Or double-click `run_edith.bat` (it uses `dist\EDITH\EDITH.exe` if you built it, otherwise `pythonw edith.py`).
+7. **First voice / wake use:** `faster-whisper` downloads the `base.en` model (~140 MB) into `%USERPROFILE%\.cache\whisper\` on first transcription. To pre-download it now:
+   ```powershell
+   python -c "from faster_whisper import WhisperModel; from pathlib import Path; WhisperModel('base.en', device='cpu', compute_type='int8', download_root=str(Path.home()/'.cache'/'whisper'))"
+   ```
+   Without internet, use the older Whisper `.pt` model at `%USERPROFILE%\.cache\whisper\<model>.pt` instead.
+8. **Open the caption:** EDITH starts as a small `E` icon (bottom-right). Click it or press `Alt+E`. Replies are silent by default in a fresh config — say/type `voice on` to enable speech, `wake word off` for push-to-talk only. Settings are saved to `%USERPROFILE%\.edith-assistant\config.json` when changed.
+
+### CLI options
+
 ```powershell
 python edith.py                        # run from source
-python edith.py --selftest             # 153 command-dispatch checks, no side effects
+python edith.py --selftest             # 156 command-dispatch checks, no side effects
 python edith.py --version              # print EDITH version
 python edith.py --test-voice           # local voice check (female default)
 python edith.py --test-voice --voice=male
 python edith.py --crash-report         # print local crash/interruption log summary
 ```
 
-Or double-click `run_edith.bat`: it runs `dist\EDITH\EDITH.exe` when built, otherwise `pythonw edith.py` (or `python edith.py`).
-
 ### Build a standalone exe
 
 ```powershell
+python -m pip install pyinstaller
 python build.py              # dist\EDITH\EDITH.exe  (~31 MB folder, fast start)
 python build.py --onefile    # dist\EDITH.exe        (~12 MB, slower first start)
 ```
 
-After building, run `dist\EDITH\EDITH.exe --selftest` to verify the packaged app.
+After building, run `dist\EDITH\EDITH.exe --selftest` to verify the packaged app. To share the one-folder build, zip the **entire** `dist\EDITH` folder (not just the exe). The recipient still needs Python + `faster-whisper` (and a cached model or internet on first use) for voice/wake; everything else works from the exe alone.
 
 ---
 
@@ -295,7 +332,7 @@ EDITH keeps context between commands:
 | Explore | `where am i`, `go up`, `go back`, `go forward` |
 | Laptop map | `drives`, `show places`, `map`, `refresh map` |
 | Find files | `find edith`, `find my resume`, `locate notes`, `search files for report`, `search everywhere for resume`, `find notes.txt anywhere` |
-| Web / Kestrel | `open youtube`, `go to github.com`, `search youtube for python tutorial`, `google search for cats`, `new tab in kestrel`, `reload page in browser` |
+| Web / Kestrel | `open youtube`, `open whatsapp through browser`, `open whatsapp web in browser`, `go to github.com`, `search youtube for python tutorial`, `google search for cats`, `new tab in kestrel`, `reload page in browser` |
 | Media / Spotify | `play music`, `play despacito`, `pause music`, `next song`, `previous track`, `what's playing`, `volume up`, `volume down`, `mute` |
 | Settings | `open wifi settings`, `open bluetooth settings`, `open display settings`, `open settings` |
 | Date / time / calendar | `what time is it`, `what is today's date`, `date and time`, `what's on my calendar`, `open calendar` |
@@ -507,7 +544,7 @@ Data files in `%USERPROFILE%\.edith-assistant\`:
 ## Offline & Safety Notes
 
 - **Offline by default:** no network calls are made unless you set `"allow_browser_search": true` (opens a Google search in Kestrel), use explicit web navigation/site search/Spotify (Kestrel/Spotify need internet), enable the optional AI layer, run `check for updates` with an `update_url`, or leave `tts_engine: "auto"`/`"edge"` (smooth neural TTS uses the network when `edge-tts` is installed; it falls back to offline local voices automatically — set `"sapi"` for a 100% offline voice).
-- **Speech model:** EDITH never downloads a model silently. Put `<model>.pt` in `%USERPROFILE%\.cache\whisper\` or cache the fast faster-whisper model yourself. If missing, the MIC button and wake word explain/disable themselves.
+- **Speech model:** local only — audio never leaves the PC. With `faster-whisper` installed, the first transcription downloads the `base.en` model (~140 MB) from Hugging Face into `%USERPROFILE%\.cache\whisper\`; after that it runs fully offline. You can pre-download it (command above) or use the older Whisper `.pt` model at `%USERPROFILE%\.cache\whisper\<model>.pt`. If no model can be loaded, the MIC button and wake word explain/disable themselves.
 - **TTS:** local OneCore/SAPI via `win32com`; optional `edge-tts` online; last resort env-safe PowerShell `System.Speech`. Spoken text is never interpolated into a script.
 - **Typing:** terminal-aware clipboard paste with clipboard restore after the paste settles; Unicode `SendInput` fallback. Spoken transcripts are only typed into the active window in dictation mode; in command mode they are routed as commands.
 - **Protected processes** (Explorer, LSASS, etc.) are never closed. Closing an app first sends `WM_CLOSE`; tray/background processes are terminated by exact image name only.
@@ -525,6 +562,7 @@ Data files in `%USERPROFILE%\.edith-assistant\`:
 |---|---|
 | `edith.py` | Entire application: STT/TTS/wake listener, Win32 helpers, engine, Tkinter UI, self-test |
 | `build.py` | PyInstaller build script (one-folder or `--onefile`) |
+| `requirements.txt` | Python packages for running from source (`pip install -r requirements.txt`) |
 | `run_edith.bat` | Launcher: runs `dist\EDITH\EDITH.exe` if built, otherwise `pythonw edith.py` |
 | `assets/` | Icons and UI resources |
 | `README.md` | This guide |

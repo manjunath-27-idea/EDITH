@@ -3338,6 +3338,8 @@ SITE_URLS: Dict[str, str] = {
     "facebook": "https://www.facebook.com",
     "whatsapp": "https://web.whatsapp.com",
     "whatsapp web": "https://web.whatsapp.com",
+    "whats app": "https://web.whatsapp.com",
+    "whatsapp messenger": "https://web.whatsapp.com",
     "chatgpt": "https://chatgpt.com",
     "gemini": "https://gemini.google.com",
     "claude": "https://claude.ai",
@@ -3403,11 +3405,20 @@ def _version_tuple(v: str) -> Tuple[int, ...]:
 
 def web_url_for(text: str) -> Optional[str]:
     """Return a URL when text is a web address or known site name, else None."""
-    t = (text or "").strip().strip("\"'<>")
+    t = (text or "").strip().strip("\"'<>").rstrip(" .!?")
     t = re.sub(r"^(?:the\s+)?(?:website|site|webpage|page)\s+", "", t, flags=re.I).strip()
+    # "open whatsapp through browser" / "in the browser" / "on kestrel" -> the site name.
+    t = re.sub(
+        r"\s+(?:through|via|using|with|in|on)\s+(?:the\s+)?(?:web\s+)?"
+        r"(?:browser|kestrel|chrome|firefox|internet)$",
+        "", t, flags=re.I).strip()
     if not t:
         return None
     low = re.sub(r"\s+", " ", t.lower()).strip(" .,!?")
+    low = re.sub(r"^the\s+", "", low)
+    key = low.replace("'", "")
+    if key in SITE_URLS:
+        return SITE_URLS[key]
     if low in SITE_URLS:
         return SITE_URLS[low]
     if re.match(r"^https?://", t, re.I):
@@ -7533,6 +7544,9 @@ def run_selftest() -> int:
         ("show sound settings", "settings", True),
         # web navigation and site search in Kestrel
         ("open youtube", "open_app", True),
+        ("open whatsapp", "open_app", True),
+        ("open whats app through browser", "open_app", True),
+        ("open whatsapp web in browser", "open_app", True),
         ("go to github.com", "navigate", True),
         ("search youtube for python tutorial", "web_navigate", True),
         ("youtube search lofi", "web_navigate", True),

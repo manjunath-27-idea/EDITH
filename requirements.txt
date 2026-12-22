@@ -1,0 +1,19 @@
+# E.D.I.T.H. Local — Windows desktop assistant
+# Install:  python -m pip install -r requirements.txt
+# Tested with Python 3.13 on Windows 11.
+
+# Core (required)
+psutil>=5.9
+pywin32>=306
+PyAudio>=0.2.13
+
+# Local speech-to-text + wake word ("hi edith")
+# First use downloads the base.en model (~140 MB) to %USERPROFILE%\.cache\whisper\
+faster-whisper>=1.0
+
+# Smooth neural voice (optional; falls back to built-in Windows voices offline)
+# Also install ffmpeg/ffplay and put it on PATH for neural playback.
+edge-tts>=7.4.2
+
+# Build a standalone exe (optional):  python build.py
+# pyinstaller>=6.0
